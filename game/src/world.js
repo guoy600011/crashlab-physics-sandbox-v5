@@ -1,504 +1,592 @@
-// CrashLab's physics world: rigid boxes and circles, springs, explosions and the
-// four one-click scenes. No drawing and no browser in here — step() advances the
-// simulation in fixed substeps, and the renderer paints whatever state results.
-//
-// Bodies are boxes (w x h) or circles (r), each with a material from config.js.
-// Contacts come from circle-circle, circle-box and box-box (SAT) tests; an impulse
-// solver with friction runs several passes per substep, which is what lets towers
-// stand, bridges sag and dominoes fall in a line instead of jittering apart.
+// CrashLab — the physics world: my own small rigid-body engine (boxes and
+// circles, density-based mass, a sequential-impulse contact solver running
+// 2 substeps x 7 iterations per fixed step, distance springs with anchor
+// offsets, wheel motors, radial explosions) and the five deterministic
+// scene builders. No drawing and no browser in here except nothing at all:
+// the same seed always builds the same world and steps it the same way.
 
-import { FIELD, GRAVITY, MATERIALS, SOLVER } from './config.js';
+import {
+  FIELD_W, GRAVITY, GROUND_MATERIAL, GROUND_Y, ITERATIONS, MASS_SCALE,
+  MATERIALS, STEP, SUBSTEPS,
+} from './config.js';
+import { createRandom } from './random.js';
+
+const CONTACT_MARGIN = 0.5; // contacts engage this far (px) before touching, so a
+                           // stack built exactly touching is held from the first
+                           // substep instead of free-falling into its supports
+const SLOP = 0.5;          // penetration allowed before the solver pushes back
+const BAUMGARTE = 0.3;     // fraction of overlap fed back as velocity per substep
+const MAX_BIAS = 150;      // cap on that feedback velocity (px/s): deep initial
+                           // overlaps (a deck end tucked into a cliff strip, a
+                           // plank post poking into its plank) then resolve by
+                           // easing apart, not by being launched
+const REST_SPEED = 60;     // impacts slower than this (px/s) do not bounce
+const MOTOR_ACCEL = 90;    // rad/s^2 a wheel motor can demand
+const FLASH_LIFE = 0.35;   // seconds an explosion flash stays visible
+const SLEEP_SPEED = 4;     // below this (px/s, and 0.06 rad/s) a body is settling
+const SLEEP_TIME = 0.75;   // seconds of settling before a body falls asleep
+const WAKE_SPEED = 12;     // an impact faster than this (px/s) wakes a sleeper; it is low because a falling domino first brushes the next one gently
 
 let nextId = 1;
 
-function makeBody(shape, x, y, opts) {
-  const mat = MATERIALS[opts.material ?? 'wood'];
-  const body = {
-    id: nextId++,
-    shape,
-    x, y,
-    angle: opts.angle ?? 0,
-    vx: 0, vy: 0, va: 0,
-    w: opts.w ?? 0, h: opts.h ?? 0, r: opts.r ?? 0,
-    material: opts.material ?? 'wood',
-    friction: opts.friction ?? mat.friction,
-    restitution: opts.restitution ?? mat.restitution,
-    isStatic: opts.isStatic ?? false,
-    motor: opts.motor ?? 0,
-    label: opts.label ?? '',
-    touching: false,
-  };
-  if (body.isStatic) {
-    body.invMass = 0; body.invInertia = 0;
-  } else if (shape === 'circle') {
-    const mass = mat.density * Math.PI * body.r * body.r / 1000;
-    body.invMass = 1 / mass;
-    body.invInertia = 1 / (0.5 * mass * body.r * body.r);
-  } else {
-    const mass = mat.density * body.w * body.h / 1000;
-    body.invMass = 1 / mass;
-    body.invInertia = 1 / ((mass * (body.w * body.w + body.h * body.h)) / 12);
-  }
-  return body;
+function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
 }
 
-const cos = (b) => Math.cos(b.angle);
-const sin = (b) => Math.sin(b.angle);
+// ---------------------------------------------------------------- bodies
 
-/** A body's local point in world space. */
-export function localToWorld(b, lx, ly) {
-  const c = cos(b), s = sin(b);
+function baseBody(kind, material, x, y, angle) {
+  const mat = MATERIALS[material];
+  return {
+    id: nextId++,
+    kind,                       // 'box' | 'circle'
+    material,
+    friction: mat.friction,
+    restitution: mat.restitution,
+    x, y, angle: angle || 0,
+    vx: 0, vy: 0, va: 0,
+    w: 0, h: 0, r: 0,
+    invMass: 0, invI: 0,
+    isStatic: false,
+    motor: 0,                   // target angular velocity for driven wheels
+    asleep: false, sleepTime: 0,
+  };
+}
+
+// A sleeping body is out of the simulation until something wakes it: it
+// counts as immovable, exactly like a static one. Sleeping is what lets
+// towers and pyramids stand perfectly still instead of creeping under
+// solver noise.
+function effInvMass(b) { return b.isStatic || b.asleep ? 0 : b.invMass; }
+function effInvI(b) { return b.isStatic || b.asleep ? 0 : b.invI; }
+export function wakeBody(b) { b.asleep = false; b.sleepTime = 0; }
+function wakeAll(world) { for (const b of world.bodies) wakeBody(b); }
+
+function finishBody(b, density, area, inertiaFactor) {
+  const mass = (density * area) / MASS_SCALE;
+  b.invMass = 1 / mass;
+  b.invI = 1 / (mass * inertiaFactor);
+  return b;
+}
+
+export function addBox(world, material, x, y, w, h, opts = {}) {
+  const b = baseBody('box', material, x, y, opts.angle || 0);
+  b.w = w; b.h = h;
+  if (opts.static) { b.isStatic = true; return push(world, b); }
+  const density = MATERIALS[material].density;
+  return push(world, finishBody(b, density, w * h, (w * w + h * h) / 12));
+}
+
+export function addCircle(world, material, x, y, r, opts = {}) {
+  const b = baseBody('circle', material, x, y, 0);
+  b.r = r;
+  if (opts.motor) b.motor = opts.motor;
+  if (opts.static) { b.isStatic = true; return push(world, b); }
+  const density = MATERIALS[material].density;
+  return push(world, finishBody(b, density, Math.PI * r * r, (r * r) / 2));
+}
+
+function push(world, b) {
+  world.bodies.push(b);
+  return b;
+}
+
+export function removeBody(world, body) {
+  world.bodies = world.bodies.filter((b) => b !== body);
+  world.springs = world.springs.filter((s) => s.a !== body && s.b !== body);
+  wakeAll(world); // whatever it was holding up must be free to fall
+}
+
+// ------------------------------------------------------------- geometry
+
+export function worldPoint(b, lx, ly) {
+  const c = Math.cos(b.angle), s = Math.sin(b.angle);
   return { x: b.x + lx * c - ly * s, y: b.y + lx * s + ly * c };
 }
 
-/** A world point in a body's local frame. */
-function worldToLocal(b, px, py) {
-  const c = cos(b), s = sin(b);
+function localPoint(b, px, py) {
+  const c = Math.cos(b.angle), s = Math.sin(b.angle);
   const dx = px - b.x, dy = py - b.y;
   return { x: dx * c + dy * s, y: -dx * s + dy * c };
 }
 
-function pointVelocity(b, px, py) {
+function velocityAt(b, px, py) {
   return { x: b.vx - b.va * (py - b.y), y: b.vy + b.va * (px - b.x) };
 }
 
-function applyImpulse(b, jx, jy, px, py) {
-  if (b.isStatic) return;
-  b.vx += jx * b.invMass;
-  b.vy += jy * b.invMass;
-  b.va += ((px - b.x) * jy - (py - b.y) * jx) * b.invInertia;
+export function bodyAt(world, px, py) {
+  for (let i = world.bodies.length - 1; i >= 0; i--) {
+    const b = world.bodies[i];
+    if (b.kind === 'circle') {
+      const dx = px - b.x, dy = py - b.y;
+      if (dx * dx + dy * dy <= b.r * b.r) return b;
+    } else {
+      const l = localPoint(b, px, py);
+      if (Math.abs(l.x) <= b.w / 2 && Math.abs(l.y) <= b.h / 2) return b;
+    }
+  }
+  return null;
 }
 
-// ---- contact generation: each returns contacts {a, b, nx, ny, pen, px, py} ----
+// -------------------------------------------------------------- springs
 
-function contactCircleCircle(a, b, out) {
+// A distance spring between anchor points on two bodies. `a` may be null:
+// then anchor A is the fixed world point (ax, ay) — the pointer drag uses it.
+export function addSpring(world, a, b, anchorA, anchorB, stiffness, damping, restLength) {
+  const pa = a ? worldPoint(a, anchorA.x, anchorA.y) : { x: anchorA.x, y: anchorA.y };
+  const pb = worldPoint(b, anchorB.x, anchorB.y);
+  const rest = restLength !== undefined
+    ? restLength
+    : Math.hypot(pb.x - pa.x, pb.y - pa.y);
+  const s = { a, b, ax: anchorA.x, ay: anchorA.y, bx: anchorB.x, by: anchorB.y, k: stiffness, c: damping, rest };
+  world.springs.push(s);
+  return s;
+}
+
+export function removeSpring(world, s) {
+  world.springs = world.springs.filter((x) => x !== s);
+}
+
+function applySpring(s, h) {
+  const pa = s.a ? worldPoint(s.a, s.ax, s.ay) : { x: s.ax, y: s.ay };
+  const pb = worldPoint(s.b, s.bx, s.by);
+  let dx = pb.x - pa.x, dy = pb.y - pa.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-6) return;
+  dx /= len; dy /= len;
+  const va = s.a ? velocityAt(s.a, pa.x, pa.y) : { x: 0, y: 0 };
+  const vb = velocityAt(s.b, pb.x, pb.y);
+  const rvn = (vb.x - va.x) * dx + (vb.y - va.y) * dy;
+  const f = s.k * (len - s.rest) + s.c * rvn;   // > 0 when stretched: pulls together
+  applyForceAt(s.b, -f * dx, -f * dy, pb.x, pb.y, h);
+  if (s.a) applyForceAt(s.a, f * dx, f * dy, pa.x, pa.y, h);
+}
+
+function applyForceAt(b, fx, fy, px, py, h) {
+  if (b.isStatic || b.asleep) return;
+  b.vx += fx * b.invMass * h;
+  b.vy += fy * b.invMass * h;
+  b.va += ((px - b.x) * fy - (py - b.y) * fx) * b.invI * h;
+}
+
+// ------------------------------------------------------------ explosion
+
+export function explode(world, x, y) {
+  const R = 170, POWER = 640;
+  for (const b of world.bodies) {
+    if (b.isStatic) continue;
+    const reach = b.kind === 'circle' ? b.r : Math.hypot(b.w, b.h) / 2;
+    let dx = b.x - x, dy = b.y - y;
+    const d = Math.hypot(dx, dy);
+    if (d > R + reach) continue;
+    wakeBody(b);
+    if (d < 1e-4) { dx = 0; dy = -1; } else { dx /= d; dy /= d; }
+    const fall = clamp(1 - d / (R + reach), 0, 1);
+    const dv = POWER * fall;
+    b.vx += dx * dv;
+    b.vy += dy * dv - 70 * fall;
+    b.va += ((b.x - x) * dy - (b.y - y) * dx) * 0.006 * fall;
+  }
+  world.flashes.push({ x, y, age: 0 });
+}
+
+// ------------------------------------------------------------- contacts
+
+// A contact: point (px, py), unit normal (nx, ny) pointing from a to b
+// (b === null is the ground/walls, an immovable plane), penetration pen.
+function contact(a, b, px, py, nx, ny, pen) {
+  return { a, b, px, py, nx, ny, pen, jn: 0, jt: 0, massN: 0, massT: 0, bias: 0, mu: 0 };
+}
+
+function corners(b) {
+  const hw = b.w / 2, hh = b.h / 2;
+  return [
+    worldPoint(b, -hw, -hh), worldPoint(b, hw, -hh),
+    worldPoint(b, hw, hh), worldPoint(b, -hw, hh),
+  ];
+}
+
+function groundContacts(b, out) {
+  // Contact normals point from a to b (the solver pushes a along -n and b
+  // along +n); here b is the ground half-space or the wall, so the ground
+  // normal points DOWN into the floor and the wall normals point out of
+  // the field. (In y-down coordinates that is what "from the body toward
+  // the ground" means.)
+  const mu = Math.sqrt(b.friction * GROUND_MATERIAL.friction);
+  // A box meets the ground at its two bottom corners and the midpoint of
+  // its bottom face: three points hold a wide flat box (the tower's slab,
+  // a deck plank) much steadier than two corner points alone.
+  const pts = b.kind === 'circle'
+    ? [{ x: b.x, y: b.y + b.r }, { x: b.x - b.r, y: b.y }, { x: b.x + b.r, y: b.y }]
+    : [...corners(b), worldPoint(b, 0, b.h / 2)];
+  for (const p of pts) {
+    if (p.y > GROUND_Y - CONTACT_MARGIN) { const c = contact(b, null, p.x, GROUND_Y, 0, 1, p.y - GROUND_Y); c.mu = mu; out.push(c); }
+    if (p.x < 0) { const c = contact(b, null, 0, p.y, -1, 0, -p.x); c.mu = mu; out.push(c); }
+    if (p.x > FIELD_W) { const c = contact(b, null, FIELD_W, p.y, 1, 0, p.x - FIELD_W); c.mu = mu; out.push(c); }
+  }
+}
+
+function circleCircle(a, b, out) {
   const dx = b.x - a.x, dy = b.y - a.y;
   const rr = a.r + b.r;
   const d2 = dx * dx + dy * dy;
   if (d2 >= rr * rr) return;
-  const d = Math.sqrt(d2) || 0.001;
+  const d = Math.sqrt(d2) || 0.0001;
   const nx = dx / d, ny = dy / d;
-  out.push({ a, b, nx, ny, pen: rr - d, px: a.x + nx * a.r, py: a.y + ny * a.r });
+  out.push(contact(a, b, a.x + nx * a.r, a.y + ny * a.r, nx, ny, rr - d));
 }
 
-function contactCircleBox(circle, box, out) {
-  const lp = worldToLocal(box, circle.x, circle.y);
+function circleBox(circle, box, flip, out) {
+  const l = localPoint(box, circle.x, circle.y);
   const hw = box.w / 2, hh = box.h / 2;
-  const cx = Math.max(-hw, Math.min(hw, lp.x));
-  const cy = Math.max(-hh, Math.min(hh, lp.y));
-  let nx, ny, pen, px, py;
-  if (cx === lp.x && cy === lp.y) {
-    // Centre inside the box: leave by the nearest face.
-    const dxl = hw - Math.abs(lp.x), dyl = hh - Math.abs(lp.y);
-    let lnx = 0, lny = 0;
-    if (dxl < dyl) { lnx = lp.x >= 0 ? 1 : -1; pen = dxl + circle.r; }
-    else { lny = lp.y >= 0 ? 1 : -1; pen = dyl + circle.r; }
-    const c = cos(box), s = sin(box);
-    nx = lnx * c - lny * s; ny = lnx * s + lny * c;
-    px = circle.x; py = circle.y;
+  const cx = clamp(l.x, -hw, hw), cy = clamp(l.y, -hh, hh);
+  let nlx, nly, pen, plx, ply;
+  if (cx === l.x && cy === l.y) {
+    // Centre inside the box: push out through the nearest face.
+    const dxf = hw - Math.abs(l.x), dyf = hh - Math.abs(l.y);
+    if (dxf < dyf) { nlx = l.x >= 0 ? 1 : -1; nly = 0; pen = circle.r + dxf; plx = l.x + nlx * dxf; ply = l.y; }
+    else { nlx = 0; nly = l.y >= 0 ? 1 : -1; pen = circle.r + dyf; plx = l.x; ply = l.y + nly * dyf; }
   } else {
-    const wp = localToWorld(box, cx, cy);
-    const dx = circle.x - wp.x, dy = circle.y - wp.y;
+    const dx = l.x - cx, dy = l.y - cy;
     const d = Math.hypot(dx, dy);
     if (d >= circle.r) return;
-    nx = dx / (d || 1); ny = dy / (d || 1);
-    pen = circle.r - d; px = wp.x; py = wp.y;
+    nlx = dx / d; nly = dy / d; pen = circle.r - d; plx = cx; ply = cy;
   }
-  // Normal must point from the box toward the circle; flip into (a -> b) order.
-  out.push({ a: box, b: circle, nx, ny, pen, px, py });
+  const p = worldPoint(box, plx, ply);
+  const c = Math.cos(box.angle), s = Math.sin(box.angle);
+  // (nx, ny) as computed points from the box toward the circle. The contact
+  // normal must point from a to b: with flip, a is the box (keep it);
+  // without, a is the circle (negate it).
+  let nx = nlx * c - nly * s, ny = nlx * s + nly * c;
+  if (!flip) { nx = -nx; ny = -ny; }
+  out.push(contact(flip ? box : circle, flip ? circle : box, p.x, p.y, nx, ny, pen));
 }
 
-function boxVertices(b) {
-  const hw = b.w / 2, hh = b.h / 2;
-  return [
-    localToWorld(b, -hw, -hh), localToWorld(b, hw, -hh),
-    localToWorld(b, hw, hh), localToWorld(b, -hw, hh),
-  ];
-}
-
-function pointInBox(p, box) {
-  const lp = worldToLocal(box, p.x, p.y);
-  return Math.abs(lp.x) <= box.w / 2 && Math.abs(lp.y) <= box.h / 2;
-}
-
-function contactBoxBox(a, b, out) {
+function boxBox(a, b, out) {
+  // SAT on both boxes' axes for the minimum-overlap axis...
   const axes = [];
-  for (const body of [a, b]) {
-    const c = cos(body), s = sin(body);
+  for (const bdy of [a, b]) {
+    const c = Math.cos(bdy.angle), s = Math.sin(bdy.angle);
     axes.push({ x: c, y: s }, { x: -s, y: c });
   }
+  const ca = corners(a), cb = corners(b);
   let best = null;
-  for (const axis of axes) {
-    let minA = Infinity, maxA = -Infinity, minB = Infinity, maxB = -Infinity;
-    for (const v of boxVertices(a)) { const d = v.x * axis.x + v.y * axis.y; if (d < minA) minA = d; if (d > maxA) maxA = d; }
-    for (const v of boxVertices(b)) { const d = v.x * axis.x + v.y * axis.y; if (d < minB) minB = d; if (d > maxB) maxB = d; }
-    const overlap = Math.min(maxA, maxB) - Math.max(minA, minB);
-    if (overlap <= 0) return;
-    if (best === null || overlap < best.pen) {
-      let { x: nx, y: ny } = axis;
-      if ((b.x - a.x) * nx + (b.y - a.y) * ny < 0) { nx = -nx; ny = -ny; }
-      best = { nx, ny, pen: overlap };
+  for (const ax of axes) {
+    let mnA = Infinity, mxA = -Infinity, mnB = Infinity, mxB = -Infinity;
+    for (const p of ca) { const d = p.x * ax.x + p.y * ax.y; if (d < mnA) mnA = d; if (d > mxA) mxA = d; }
+    for (const p of cb) { const d = p.x * ax.x + p.y * ax.y; if (d < mnB) mnB = d; if (d > mxB) mxB = d; }
+    const overlap = Math.min(mxA, mxB) - Math.max(mnA, mnB);
+    if (overlap <= -CONTACT_MARGIN) return;
+    if (!best || overlap < best.overlap) {
+      const dir = (b.x - a.x) * ax.x + (b.y - a.y) * ax.y >= 0 ? 1 : -1;
+      best = { overlap: Math.max(overlap, 0), nx: ax.x * dir, ny: ax.y * dir };
     }
   }
-  const points = [];
-  for (const v of boxVertices(a)) if (pointInBox(v, b)) points.push(v);
-  for (const v of boxVertices(b)) if (pointInBox(v, a)) points.push(v);
-  if (points.length === 0) {
-    points.push({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
-  }
-  if (points.length > 2) {
-    // Keep the two most separated penetrating vertices.
-    let p1 = points[0], p2 = points[1], far = -1;
-    for (const p of points) for (const q of points) {
-      const d = (p.x - q.x) ** 2 + (p.y - q.y) ** 2;
-      if (d > far) { far = d; p1 = p; p2 = q; }
+  // ...and contact points from whichever corners sit inside the other box.
+  let made = 0;
+  for (const p of ca) {
+    const l = localPoint(b, p.x, p.y);
+    if (Math.abs(l.x) <= b.w / 2 + SLOP && Math.abs(l.y) <= b.h / 2 + SLOP) {
+      out.push(contact(a, b, p.x, p.y, best.nx, best.ny, best.overlap));
+      made++;
     }
-    out.push({ a, b, ...best, px: p1.x, py: p1.y }, { a, b, ...best, px: p2.x, py: p2.y });
-    return;
   }
-  for (const p of points) out.push({ a, b, ...best, px: p.x, py: p.y });
+  for (const p of cb) {
+    const l = localPoint(a, p.x, p.y);
+    if (Math.abs(l.x) <= a.w / 2 + SLOP && Math.abs(l.y) <= a.h / 2 + SLOP) {
+      out.push(contact(a, b, p.x, p.y, best.nx, best.ny, best.overlap));
+      made++;
+    }
+  }
+  if (made === 0) {
+    out.push(contact(a, b, (a.x + b.x) / 2, (a.y + b.y) / 2, best.nx, best.ny, best.overlap));
+  }
 }
 
-function contactsFor(a, b, out) {
-  if (a.shape === 'circle' && b.shape === 'circle') contactCircleCircle(a, b, out);
-  else if (a.shape === 'circle' && b.shape === 'box') contactCircleBox(a, b, out);
-  else if (a.shape === 'box' && b.shape === 'circle') contactCircleBox(b, a, out);
-  else contactBoxBox(a, b, out);
+function collide(a, b, out) {
+  if (a.kind === 'circle' && b.kind === 'circle') circleCircle(a, b, out);
+  else if (a.kind === 'circle') circleBox(a, b, false, out);
+  else if (b.kind === 'circle') circleBox(b, a, true, out);
+  else boxBox(a, b, out);
 }
 
-function solveContact(ct) {
-  const { a, b, nx, ny } = ct;
-  const pa = pointVelocity(a, ct.px, ct.py);
-  const pb = pointVelocity(b, ct.px, ct.py);
-  const rvx = pb.x - pa.x, rvy = pb.y - pa.y;
-  const vn = rvx * nx + rvy * ny;
-  const ra = { x: ct.px - a.x, y: ct.py - a.y };
-  const rb = { x: ct.px - b.x, y: ct.py - b.y };
-  const raCn = ra.x * ny - ra.y * nx, rbCn = rb.x * ny - rb.y * nx;
-  const massN = a.invMass + b.invMass + a.invInertia * raCn * raCn + b.invInertia * rbCn * rbCn;
-  if (massN === 0) return;
-  let jn = 0;
-  if (vn < 0) {
-    const rest = vn < -60 ? Math.max(a.restitution, b.restitution) : 0;
-    jn = (-(1 + rest) * vn) / massN;
-    applyImpulse(a, -jn * nx, -jn * ny, ct.px, ct.py);
-    applyImpulse(b, jn * nx, jn * ny, ct.px, ct.py);
+function prepare(c, h) {
+  const a = c.a, b = c.b;
+  const rax = c.px - a.x, ray = c.py - a.y;
+  const rbx = b ? c.px - b.x : 0, rby = b ? c.py - b.y : 0;
+  c.rax = rax; c.ray = ray; c.rbx = rbx; c.rby = rby;
+  // The closing speed first: a fast impact wakes a sleeping partner before
+  // masses are read, so the sleeper takes its share of the hit.
+  const va0 = velocityAt(a, c.px, c.py);
+  const vb0 = b ? velocityAt(b, c.px, c.py) : { x: 0, y: 0 };
+  const vn0 = (vb0.x - va0.x) * c.nx + (vb0.y - va0.y) * c.ny;
+  if (vn0 < -WAKE_SPEED) {
+    if (a.asleep) wakeBody(a);
+    if (b && b.asleep) wakeBody(b);
   }
-  // Friction, against the post-impulse tangential relative velocity.
-  const pa2 = pointVelocity(a, ct.px, ct.py);
-  const pb2 = pointVelocity(b, ct.px, ct.py);
-  const tx = -ny, ty = nx;
-  const vt = (pb2.x - pa2.x) * tx + (pb2.y - pa2.y) * ty;
-  const raCt = ra.x * ty - ra.y * tx, rbCt = rb.x * ty - rb.y * tx;
-  const massT = a.invMass + b.invMass + a.invInertia * raCt * raCt + b.invInertia * rbCt * rbCt;
-  if (massT > 0) {
-    let jt = -vt / massT;
-    const mu = Math.sqrt(a.friction * b.friction);
-    const maxF = mu * Math.max(jn, 0.5);
-    jt = Math.max(-maxF, Math.min(maxF, jt));
-    applyImpulse(a, -jt * tx, -jt * ty, ct.px, ct.py);
-    applyImpulse(b, jt * tx, jt * ty, ct.px, ct.py);
-  }
-  a.touching = true; b.touching = true;
+  const rnA = rax * c.ny - ray * c.nx;
+  const rnB = b ? rbx * c.ny - rby * c.nx : 0;
+  const kn = effInvMass(a) + (b ? effInvMass(b) : 0) + effInvI(a) * rnA * rnA + (b ? effInvI(b) * rnB * rnB : 0);
+  c.massN = kn > 0 ? 1 / kn : 0;
+  const tx = -c.ny, ty = c.nx;
+  const rtA = rax * ty - ray * tx;
+  const rtB = b ? rbx * ty - rby * tx : 0;
+  const kt = effInvMass(a) + (b ? effInvMass(b) : 0) + effInvI(a) * rtA * rtA + (b ? effInvI(b) * rtB * rtB : 0);
+  c.massT = kt > 0 ? 1 / kt : 0;
+  // Restitution combines by the smaller of the two: a rubber ball bounces
+  // off rubber, thuds onto wood and stone — which is also what keeps the
+  // domino ball rolling along the ground instead of bouncing the line.
+  const ea = a.restitution, eb = b ? b.restitution : GROUND_MATERIAL.restitution;
+  const e = Math.min(ea, eb);
+  const bounce = vn0 < -REST_SPEED ? -e * vn0 : 0;
+  const baum = Math.min((BAUMGARTE / h) * Math.max(0, c.pen - SLOP), MAX_BIAS);
+  c.bias = Math.max(baum, bounce);
+  c.mu = c.linkedPair ? 0 : b ? Math.sqrt(a.friction * b.friction) : c.mu || Math.sqrt(a.friction * GROUND_MATERIAL.friction);
 }
 
-function separate(ct) {
-  const { a, b, nx, ny, pen } = ct;
-  const total = a.invMass + b.invMass;
-  if (total === 0 || pen <= 0) return;
-  const push = Math.min(pen, 12) * 0.7 / total;
-  a.x -= nx * push * a.invMass; a.y -= ny * push * a.invMass;
-  b.x += nx * push * b.invMass; b.y += ny * push * b.invMass;
+function applyImpulse(c, nx, ny, lambda) {
+  const a = c.a, b = c.b;
+  a.vx -= nx * lambda * effInvMass(a);
+  a.vy -= ny * lambda * effInvMass(a);
+  a.va -= effInvI(a) * (c.rax * (ny * lambda) - c.ray * (nx * lambda));
+  if (b) {
+    b.vx += nx * lambda * effInvMass(b);
+    b.vy += ny * lambda * effInvMass(b);
+    b.va += effInvI(b) * (c.rbx * (ny * lambda) - c.rby * (nx * lambda));
+  }
 }
 
-// ---- the world ----
+function solve(c) {
+  const a = c.a, b = c.b;
+  // Normal impulse, accumulated and clamped to >= 0.
+  let va = velocityAt(a, c.px, c.py);
+  let vb = b ? velocityAt(b, c.px, c.py) : { x: 0, y: 0 };
+  const vn = (vb.x - va.x) * c.nx + (vb.y - va.y) * c.ny;
+  let lambda = (c.bias - vn) * c.massN;
+  const jn = Math.max(0, c.jn + lambda);
+  lambda = jn - c.jn;
+  c.jn = jn;
+  applyImpulse(c, c.nx, c.ny, lambda);
+  // Friction impulse along the tangent, clamped by mu * jn.
+  va = velocityAt(a, c.px, c.py);
+  vb = b ? velocityAt(b, c.px, c.py) : { x: 0, y: 0 };
+  const tx = -c.ny, ty = c.nx;
+  const vt = (vb.x - va.x) * tx + (vb.y - va.y) * ty;
+  let lt = -vt * c.massT;
+  const maxF = c.mu * c.jn;
+  const jt = clamp(c.jt + lt, -maxF, maxF);
+  lt = jt - c.jt;
+  c.jt = jt;
+  applyImpulse(c, tx, ty, lt);
+}
 
-export function createWorld(random) {
-  const state = {
-    bodies: [], springs: [], particles: [],
-    gravitySign: 1, time: 0, flash: 0, scene: 'tower',
-    banner: '', bannerUntil: 0,
-  };
+// -------------------------------------------------------------- stepping
 
-  function addBox(x, y, w, h, opts = {}) {
-    const body = makeBody('box', x, y, { ...opts, w, h });
-    state.bodies.push(body);
-    return body;
-  }
-  function addCircle(x, y, r, opts = {}) {
-    const body = makeBody('circle', x, y, { ...opts, r });
-    state.bodies.push(body);
-    return body;
-  }
-  function addSpring(a, b, la, lb, opts = {}) {
-    const spring = {
-      a, b, lax: la.x, lay: la.y, lbx: lb.x, lby: lb.y,
-      rest: opts.rest ?? 0, stiffness: opts.stiffness ?? 60, damping: opts.damping ?? 4,
-      kind: opts.kind ?? 'spring',
-    };
-    if (!opts.rest) {
-      const pa = localToWorld(a, la.x, la.y), pb = localToWorld(b, lb.x, lb.y);
-      spring.rest = Math.hypot(pb.x - pa.x, pb.y - pa.y);
-    }
-    state.springs.push(spring);
-    return spring;
-  }
-  function removeBody(body) {
-    state.bodies = state.bodies.filter((b) => b !== body);
-    state.springs = state.springs.filter((s) => s.a !== body && s.b !== body);
-  }
-  function clearDynamics() {
-    state.bodies = state.bodies.filter((b) => b.isStatic);
-    state.springs = [];
-    state.particles = [];
-  }
-  function addStatics() {
-    addBox(FIELD.width / 2, FIELD.groundY + 32, FIELD.width + 800, 64, { isStatic: true, material: 'stone', label: 'ground' });
-    addBox(-40, FIELD.height / 2, 60, FIELD.height * 2, { isStatic: true, material: 'stone', label: 'wall' });
-    addBox(FIELD.width + 40, FIELD.height / 2, 60, FIELD.height * 2, { isStatic: true, material: 'stone', label: 'wall' });
-  }
-  function reset(scene) {
-    state.bodies = []; state.springs = []; state.particles = [];
-    state.gravitySign = 1; state.flash = 0;
-    state.scene = scene;
-    addStatics();
-    BUILDERS[scene]?.(api, random);
-  }
-  function explode(x, y, radius = 190, power = 950) {
-    state.flash = 0.22;
-    for (const b of state.bodies) {
-      if (b.isStatic) continue;
-      const dx = b.x - x, dy = b.y - y;
-      const d = Math.hypot(dx, dy);
-      if (d > radius + 60) continue;
-      const fall = Math.max(0, 1 - d / (radius + 60));
-      const push = power * fall * (0.35 + Math.min(1, b.invMass));
-      b.vx += (dx / (d || 1)) * push;
-      b.vy += (dy / (d || 1)) * push - 160 * fall;
-      b.va += (random() - 0.5) * 9 * fall;
-    }
-    for (let i = 0; i < 26; i++) {
-      const ang = random() * Math.PI * 2;
-      const speed = 120 + random() * 620;
-      state.particles.push({
-        x, y, vx: Math.cos(ang) * speed, vy: Math.sin(ang) * speed - 120,
-        life: 0, maxLife: 0.45 + random() * 0.5, size: 2 + random() * 4,
-        color: ['#f5b942', '#e5534b', '#eef1f5', '#8d99ae'][i % 4],
-      });
-    }
-  }
-  function bodyAt(x, y) {
-    for (let i = state.bodies.length - 1; i >= 0; i--) {
-      const b = state.bodies[i];
-      if (b.isStatic && b.label !== 'cliff') continue;
-      if (b.shape === 'circle') {
-        if (Math.hypot(x - b.x, y - b.y) <= b.r) return b;
-      } else {
-        const lp = worldToLocal(b, x, y);
-        if (Math.abs(lp.x) <= b.w / 2 && Math.abs(lp.y) <= b.h / 2) return b;
-      }
-    }
-    return null;
-  }
+export function createWorld() {
+  return { bodies: [], springs: [], flashes: [], scene: 'empty', seed: 1, _cache: new Map() };
+}
 
-  function substep(dt) {
-    const g = GRAVITY * state.gravitySign;
-    for (const b of state.bodies) {
-      if (b.isStatic) continue;
-      b.vy += g * dt;
+function contactKey(c) {
+  return `${c.a.id}:${c.b ? c.b.id : 0}:${Math.round(c.px / 4)},${Math.round(c.py / 4)}`;
+}
+
+export function stepWorld(world, dt = STEP) {
+  const h = dt / SUBSTEPS;
+  // Pairs of bodies joined by a spring (for the friction rule in the
+  // contact loop below).
+  const linked = new Set();
+  for (const s of world.springs) {
+    if (s.a && s.b) linked.add(s.a.id < s.b.id ? `${s.a.id}:${s.b.id}` : `${s.b.id}:${s.a.id}`);
+  }
+  for (let sub = 0; sub < SUBSTEPS; sub++) {
+    for (const b of world.bodies) {
+      if (b.isStatic || b.asleep) continue;
+      b.vy += GRAVITY * h;
       if (b.motor) {
-        // A driven wheel: the motor holds its spin against the friction torque the
-        // ground answers with, which is what actually pushes the vehicle forward.
-        b.va += (b.motor - b.va) * Math.min(1, 30 * dt);
+        const dv = clamp(b.motor - b.va, -MOTOR_ACCEL * h, MOTOR_ACCEL * h);
+        b.va += dv;
       }
-      b.vx *= 0.999; b.vy *= 0.999; b.va *= 0.995;
     }
-    // Springs as forces at their anchor points.
-    for (const s of state.springs) {
-      const pa = localToWorld(s.a, s.lax, s.lay);
-      const pb = localToWorld(s.b, s.lbx, s.lby);
-      const dx = pb.x - pa.x, dy = pb.y - pa.y;
-      const len = Math.hypot(dx, dy) || 0.001;
-      const dirx = dx / len, diry = dy / len;
-      const va = pointVelocity(s.a, pa.x, pa.y);
-      const vb = pointVelocity(s.b, pb.x, pb.y);
-      const rel = (vb.x - va.x) * dirx + (vb.y - va.y) * diry;
-      const f = s.stiffness * (len - s.rest) * 8 + s.damping * rel;
-      if (!s.a.isStatic) applyImpulse(s.a, dirx * f * dt, diry * f * dt, pa.x, pa.y);
-      if (!s.b.isStatic) applyImpulse(s.b, -dirx * f * dt, -diry * f * dt, pb.x, pb.y);
-    }
-    for (const b of state.bodies) {
-      if (b.isStatic) continue;
-      // A speed cap as a safety net: nothing in the yard legitimately moves this
-      // fast, and one bad contact must not be able to eject a part off the field.
-      const speed = Math.hypot(b.vx, b.vy);
-      if (speed > 2200) { b.vx *= 2200 / speed; b.vy *= 2200 / speed; }
-      if (b.va > 40) b.va = 40; else if (b.va < -40) b.va = -40;
-      b.x += b.vx * dt; b.y += b.vy * dt; b.angle += b.va * dt;
-      b.touching = false;
-    }
+    for (const s of world.springs) applySpring(s, h);
+
     const contacts = [];
-    const bs = state.bodies;
+    const bs = world.bodies;
     for (let i = 0; i < bs.length; i++) {
+      if (!bs[i].isStatic && !bs[i].asleep) groundContacts(bs[i], contacts);
       for (let j = i + 1; j < bs.length; j++) {
         const a = bs[i], b = bs[j];
-        if (a.isStatic && b.isStatic) continue;
-        const dx = b.x - a.x, dy = b.y - a.y;
-        const reach = (a.shape === 'circle' ? a.r : Math.hypot(a.w, a.h) / 2) + (b.shape === 'circle' ? b.r : Math.hypot(b.w, b.h) / 2);
-        if (dx * dx + dy * dy > reach * reach) continue;
-        contactsFor(a, b, contacts);
+        if ((a.isStatic || a.asleep) && (b.isStatic || b.asleep)) continue;
+        const isLinked = linked.has(a.id < b.id ? `${a.id}:${b.id}` : `${b.id}:${a.id}`);
+        // Two spring-joined BOXES do not collide: the deck planks meet
+        // end to end, and corner contacts between abutting ends pry the
+        // joint apart — their bolts are the connection. A joined pair
+        // involving a circle still collides (the car's chassis rests on
+        // its wheels; they are tucked into it by design and the contact
+        // is what the suspension works against), but frictionlessly:
+        // friction at the wheel's tuck point would brake the wheels.
+        if (isLinked && a.kind === 'box' && b.kind === 'box') continue;
+        const before = contacts.length;
+        collide(a, b, contacts);
+        if (isLinked) {
+          for (let k = before; k < contacts.length; k++) contacts[k].linkedPair = true;
+        }
       }
     }
-    for (let pass = 0; pass < SOLVER.iterations; pass++) {
-      for (const ct of contacts) solveContact(ct);
+    for (const c of contacts) {
+      prepare(c, h);
+      // Warm start: reapply last substep's accumulated impulses for the
+      // contact that was here before. Without it every substep rebuilds
+      // a stack's whole support from zero and the solve (7 iterations)
+      // only partly converges — the stack sinks and squirms under its
+      // own weight. With it, each substep only has to absorb the new
+      // gravity increment, and towers stand.
+      const prev = world._cache.get(contactKey(c));
+      if (prev) {
+        c.jn = prev.jn;
+        c.jt = prev.jt;
+        if (c.jn) applyImpulse(c, c.nx, c.ny, c.jn);
+        if (c.jt) applyImpulse(c, -c.ny, c.nx, c.jt);
+      }
     }
-    for (const ct of contacts) separate(ct);
-    // Particles ride along, purely decorative.
-    for (const p of state.particles) {
-      p.life += dt;
-      p.vy += GRAVITY * 0.55 * dt;
-      p.x += p.vx * dt; p.y += p.vy * dt;
+    for (let it = 0; it < ITERATIONS; it++) {
+      for (const c of contacts) solve(c);
     }
-    state.particles = state.particles.filter((p) => p.life < p.maxLife && p.y < FIELD.groundY + 4);
-    if (state.flash > 0) state.flash -= dt;
+    world._cache.clear();
+    for (const c of contacts) {
+      if (c.jn > 0) world._cache.set(contactKey(c), { jn: c.jn, jt: c.jt });
+    }
+    for (const b of bs) {
+      if (b.isStatic || b.asleep) continue;
+      b.x += b.vx * h;
+      b.y += b.vy * h;
+      b.angle += b.va * h;
+    }
   }
-
-  function step(dt) {
-    state.time += dt;
-    const sub = SOLVER.substeps;
-    for (let i = 0; i < sub; i++) substep(dt / sub);
-    // Anything that escaped the yard is gone.
-    for (const b of [...state.bodies]) {
-      if (!b.isStatic && (b.y > FIELD.height + 500 || b.x < -500 || b.x > FIELD.width + 500)) removeBody(b);
+  // Sleep bookkeeping, once per step: a body that has stayed slow for
+  // SLEEP_TIME seconds freezes (motors never sleep — a driven wheel that
+  // stops turning is a stalled car, not a resting one).
+  for (const b of world.bodies) {
+    if (b.isStatic || b.asleep || b.motor) continue;
+    const slow = b.vx * b.vx + b.vy * b.vy < SLEEP_SPEED * SLEEP_SPEED && Math.abs(b.va) < 0.06;
+    if (slow) {
+      b.sleepTime += dt;
+      if (b.sleepTime >= SLEEP_TIME) {
+        b.asleep = true;
+        b.vx = 0; b.vy = 0; b.va = 0;
+      }
+    } else {
+      b.sleepTime = 0;
     }
   }
-
-  const api = { state, addBox, addCircle, addSpring, removeBody, clearDynamics, reset, explode, bodyAt, step };
-  return api;
+  for (const f of world.flashes) f.age += dt;
+  world.flashes = world.flashes.filter((f) => f.age < FLASH_LIFE);
 }
 
-// ---- scenes: the constructions a player (and the screenshots) start from ----
+// --------------------------------------------------------------- scenes
 
-function buildTower(world, random) {
-  const { addBox, addCircle, addSpring } = world;
-  // Crane: a post and an arm on the left, the wrecking ball hanging from the arm,
-  // pulled back so letting go swings it into the tower's flank.
-  addBox(120, 420, 26, 640, { isStatic: true, material: 'steel', label: 'crane' });
-  const arm = addBox(320, 108, 440, 22, { isStatic: true, material: 'steel', label: 'crane' });
-  const ball = addCircle(290, 300, 36, { material: 'steel' });
-  addSpring(arm, ball, { x: 200, y: 0 }, { x: 0, y: -30 }, { stiffness: 260, damping: 2.5, kind: 'cable' });
-  void random;
-  // The tower: five storeys of posts and beams, a glass crown, crates beside it.
-  const baseX = 800;
-  addBox(baseX, FIELD.groundY - 8, 260, 16, { material: 'stone' });
-  let y = FIELD.groundY - 16;
-  for (let level = 0; level < 5; level++) {
-    const postH = 74;
-    addBox(baseX - 62, y - postH / 2, 20, postH, { material: 'wood' });
-    addBox(baseX + 62, y - postH / 2, 20, postH, { material: 'wood' });
-    y -= postH;
-    addBox(baseX, y - 10, 168, 20, { material: 'wood' });
-    y -= 20;
-    if (level === 2) addBox(baseX, y - 21, 42, 42, { material: 'glass' });
-    if (level === 2) y -= 42;
-    if (level === 4) addBox(baseX - 30, y - 18, 36, 36, { material: 'wood' });
-    if (level === 4) y -= 36;
+export function buildScene(world, name, seed = 1) {
+  world.bodies = [];
+  world.springs = [];
+  world.flashes = [];
+  world.scene = name;
+  world.seed = seed;
+  if (world._cache) world._cache.clear();
+  const rng = createRandom(seed * 7919 + 13);
+  void rng; // constructions below are exact; the seed fixes the world anyway
+  if (name === 'tower') buildTower(world);
+  else if (name === 'bridge') buildBridge(world);
+  else if (name === 'domino') buildDomino(world);
+  else if (name === 'pyramid') buildPyramid(world);
+  // 'empty' builds nothing.
+}
+
+function buildTower(world) {
+  // Crane: a static post and arm on the left.
+  addBox(world, 'steel', 120, 420, 26, 640, { static: true });
+  addBox(world, 'steel', 320, 108, 440, 22, { static: true });
+  // Wrecking ball on its cable.
+  const arm = world.bodies[1];
+  const ball = addCircle(world, 'steel', 290, 300, 36);
+  addSpring(world, arm, ball, { x: 200, y: 0 }, { x: 0, y: -30 }, 260, 2.5);
+  // The tower: stone slab, five wood storeys.
+  addBox(world, 'stone', 800, GROUND_Y - 8, 260, 16);
+  let base = GROUND_Y - 16;
+  for (let storey = 0; storey < 5; storey++) {
+    addBox(world, 'wood', 800 - 62, base - 37, 20, 74);
+    addBox(world, 'wood', 800 + 62, base - 37, 20, 74);
+    addBox(world, 'wood', 800, base - 84, 168, 20);
+    if (storey === 2) addBox(world, 'glass', 800, base - 94 - 21, 42, 42);
+    if (storey === 4) {
+      addBox(world, 'wood', 800 - 30, base - 94 - 18, 36, 36);
+      addCircle(world, 'rubber', 800, base - 94 - 24, 24);
+    }
+    base -= 94;
   }
-  addCircle(baseX, y - 24, 24, { material: 'rubber' });
-  addBox(1130, FIELD.groundY - 22, 44, 44, { material: 'wood' });
-  addBox(1130, FIELD.groundY - 66, 44, 44, { material: 'wood' });
-  addBox(1130, FIELD.groundY - 104, 36, 32, { material: 'glass' });
-  world.state.banner = 'Wrecking tower: drag the steel ball back and let go — or drop a bomb on it';
+  // A small stack beside it.
+  addBox(world, 'wood', 1130, GROUND_Y - 22, 44, 44);
+  addBox(world, 'wood', 1130, GROUND_Y - 66, 44, 44);
+  addBox(world, 'glass', 1130, GROUND_Y - 88 - 16, 36, 32);
 }
 
 function buildBridge(world) {
-  const { addBox, addCircle, addSpring } = world;
-  // Two cliffs and a pit between them. Each cliff top has a notch one plank deep
-  // at the gap: the main block's top is at 576, a filler strip brings the outer
-  // top to 560, and the deck sits in the notch with its top flush at 560.
-  addBox(215, 680, 430, 208, { isStatic: true, material: 'stone', label: 'cliff' });
-  addBox(1065, 680, 430, 208, { isStatic: true, material: 'stone', label: 'cliff' });
-  addBox(150, 568, 300, 16, { isStatic: true, material: 'stone', label: 'cliff' });
-  addBox(1130, 568, 300, 16, { isStatic: true, material: 'stone', label: 'cliff' });
-  // The bridge: seven deck planks bolted end to end with stiff springs so the
-  // deck carries as one beam, its ends resting in the cliff notches, propped by
-  // two trestles in the pit — a post with a wide cap under the middle planks.
-  // Three long planks, so there are only two joints — and each joint sits
-  // directly over a trestle cap, so a wheel crossing it cannot push the ends
-  // down. Bolt springs tie the joints; a third trestle props the middle plank.
-  const deck = [];
-  for (let i = 0; i < 3; i++) {
-    deck.push(addBox(416 + i * 232, 568, 232, 16, { material: 'wood' }));
+  // Two cliffs with a notch each; deck top flush at y = 560.
+  addBox(world, 'stone', 215, 680, 430, 208, { static: true });
+  addBox(world, 'stone', 1065, 680, 430, 208, { static: true });
+  addBox(world, 'stone', 150, 568, 300, 16, { static: true });
+  addBox(world, 'stone', 1130, 568, 300, 16, { static: true });
+  // The deck: three planks bolted end to end.
+  const planks = [
+    addBox(world, 'wood', 416, 568, 232, 16),
+    addBox(world, 'wood', 648, 568, 232, 16),
+    addBox(world, 'wood', 880, 568, 232, 16),
+  ];
+  for (let j = 0; j < 2; j++) {
+    addSpring(world, planks[j], planks[j + 1], { x: 114, y: -6 }, { x: -114, y: -6 }, 400, 9);
+    addSpring(world, planks[j], planks[j + 1], { x: 114, y: 6 }, { x: -114, y: 6 }, 400, 9);
   }
-  for (let i = 0; i + 1 < deck.length; i++) {
-    addSpring(deck[i], deck[i + 1], { x: 114, y: -6 }, { x: -114, y: -6 }, { stiffness: 400, damping: 9 });
-    addSpring(deck[i], deck[i + 1], { x: 114, y: 6 }, { x: -114, y: 6 }, { stiffness: 400, damping: 9 });
+  // Piers whose tops exactly touch the deck's underside.
+  for (const x of [532, 648, 764]) addBox(world, 'wood', x, 656, 90, 160);
+  // The car: chassis, glass cabin, two driven wheels on soft suspension.
+  const chassis = addBox(world, 'wood', 190, 492, 118, 26);
+  addBox(world, 'glass', 168, 466, 52, 26);
+  const rear = addCircle(world, 'rubber', 152, 522, 24, { motor: 10 });
+  const front = addCircle(world, 'rubber', 228, 522, 24, { motor: 10 });
+  for (const [wheel, sx] of [[rear, -1], [front, 1]]) {
+    addSpring(world, chassis, wheel, { x: sx * 38, y: 10 }, { x: 0, y: 0 }, 95, 11);
+    addSpring(world, chassis, wheel, { x: sx * 52, y: -6 }, { x: 0, y: 0 }, 60, 9);
   }
-  for (const prop of [532, 648, 764]) {
-    // One chunky pier per prop, top exactly at the deck's underside. A separate
-    // cap on a narrow post tips off under an off-centre load; a pier cannot.
-    addBox(prop, 656, 90, 160, { material: 'wood' });
-  }
-  // The car: a crate chassis on two motor wheels, spring suspension.
-  const chassis = addBox(190, 492, 118, 26, { material: 'wood', label: 'car' });
-  addBox(168, 466, 52, 26, { material: 'glass', label: 'car' });
-  const w1 = addCircle(152, 522, 24, { material: 'rubber', motor: 10, label: 'car' });
-  const w2 = addCircle(228, 522, 24, { material: 'rubber', motor: 10, label: 'car' });
-  addSpring(chassis, w1, { x: -38, y: 10 }, { x: 0, y: 0 }, { stiffness: 95, damping: 11 });
-  addSpring(chassis, w2, { x: 38, y: 10 }, { x: 0, y: 0 }, { stiffness: 95, damping: 11 });
-  addSpring(chassis, w1, { x: -52, y: -6 }, { x: 0, y: 0 }, { stiffness: 60, damping: 9 });
-  addSpring(chassis, w2, { x: 52, y: -6 }, { x: 0, y: 0 }, { stiffness: 60, damping: 9 });
-  world.state.banner = 'Bridge run: the car drives itself — will the bridge hold?';
 }
 
-function buildDomino(world, random) {
-  const { addBox, addCircle } = world;
-  // A ramp the ball rolls down, then a curving line of dominoes, then a crate stack.
-  const ramp = addBox(255, 520, 430, 18, { isStatic: true, material: 'steel', label: 'ramp', angle: 0.42 });
-  void ramp;
-  // A stone prop under the ramp's lower half, so the ramp reads as built, not floating.
-  addBox(415, 672, 38, 128, { isStatic: true, material: 'stone', label: 'ramp prop' });
-  addCircle(105, 392, 21, { material: 'rubber' });
+function buildDomino(world) {
+  // A propped steel ramp, high side left, and the ball that runs down it.
+  addBox(world, 'steel', 255, 520, 430, 18, { static: true, angle: 0.42 });
+  addBox(world, 'stone', 415, 672, 38, 128, { static: true });
+  addCircle(world, 'rubber', 105, 392, 21);
+  // Thirteen dominoes, every third one glass; the first already leans.
   for (let i = 0; i < 13; i++) {
-    const x = 500 + i * 47;
-    // The first domino leans a hair toward the line, so the rolling ball only has
-    // to brush it to start the wave.
-    addBox(x, FIELD.groundY - 44, 15, 88, { material: i % 3 === 2 ? 'glass' : 'wood', angle: i === 0 ? 0.05 : 0 });
+    const mat = i % 3 === 2 ? 'glass' : 'wood';
+    addBox(world, mat, 500 + i * 47, GROUND_Y - 44, 15, 88, { angle: i === 0 ? 0.05 : 0 });
   }
-  addBox(1175, FIELD.groundY - 22, 44, 44, { material: 'wood' });
-  addBox(1175, FIELD.groundY - 66, 44, 44, { material: 'wood' });
-  addCircle(1175, FIELD.groundY - 112, 22, { material: 'rubber' });
-  world.state.banner = 'Domino run: nudge the first one — or roll the ball';
-  void random;
+  // The end stack.
+  addBox(world, 'wood', 1175, GROUND_Y - 22, 44, 44);
+  addBox(world, 'wood', 1175, GROUND_Y - 66, 44, 44);
+  addCircle(world, 'rubber', 1175, GROUND_Y - 88 - 22, 22);
 }
 
 function buildPyramid(world) {
-  const { addBox, addCircle } = world;
-  const size = 46;
-  const rows = 6;
-  for (let row = 0; row < rows; row++) {
-    const n = rows - row;
-    const y = FIELD.groundY - size / 2 - row * (size + 1);
+  // Six rows of boxes, 6 - r in row r, the top row glass.
+  for (let r = 0; r < 6; r++) {
+    const n = 6 - r;
+    const y = GROUND_Y - 23 - r * 47;
+    const mat = r === 5 ? 'glass' : 'wood';
     for (let i = 0; i < n; i++) {
-      const x = 640 + (i - (n - 1) / 2) * (size + 1);
-      addBox(x, y, size, size, { material: row === rows - 1 ? 'glass' : 'wood' });
+      addBox(world, mat, 640 + (i - (n - 1) / 2) * 47, y, 46, 46);
     }
   }
-  // A gate of balls above, held by one plank across two posts: pull a post and it rains.
-  addBox(300, 499, 20, 474, { material: 'stone' });
-  addBox(980, 499, 20, 474, { material: 'stone' });
-  addBox(640, 262, 720, 16, { material: 'wood', label: 'gate' });
-  const kinds = ['rubber', 'glass', 'rubber', 'steel', 'rubber', 'glass', 'rubber'];
-  for (let i = 0; i < kinds.length; i++) {
-    addCircle(400 + i * 80, 232, 21, { material: kinds[i] });
-  }
-  world.state.banner = 'Pyramid & rain: erase a stone post and the sky falls in';
+  // Two stone posts holding a plank the balls rest on.
+  addBox(world, 'stone', 300, 499, 20, 474, { static: true });
+  addBox(world, 'stone', 980, 499, 20, 474, { static: true });
+  addBox(world, 'wood', 640, 262, 720, 16);
+  const mats = ['rubber', 'glass', 'rubber', 'steel', 'rubber', 'glass', 'rubber'];
+  for (let i = 0; i < 7; i++) addCircle(world, mats[i], 400 + i * 80, 232, 21);
 }
-
-const BUILDERS = {
-  tower: buildTower,
-  bridge: buildBridge,
-  domino: buildDomino,
-  pyramid: buildPyramid,
-  empty: (world) => { world.state.banner = 'Empty yard: pick a part and click to drop it'; },
-};
