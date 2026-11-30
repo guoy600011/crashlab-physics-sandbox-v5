@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CrashLab — physics sandbox</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0e1a2e; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  #bar { position: fixed; top: 0; left: 0; right: 0; height: 52px; display: flex; flex-wrap: nowrap; align-items: center; gap: 6px 9px; padding: 5px 10px; background: #0a1220; border-bottom: 1px solid #26334f; z-index: 2; box-sizing: border-box; overflow: hidden; }
+  #bar .brand { color: #f5b942; font-weight: 800; font-size: 17px; letter-spacing: 0.02em; margin-right: 0; white-space: nowrap; }
+  #bar .brand small { color: #9fb0c3; font-weight: 600; font-size: 10.5px; letter-spacing: 0.04em; margin-left: 5px; }
+  #bar .group { display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; }
+  #bar .group .cap { color: #64748f; font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.07em; margin-right: 0; }
+  #bar button { background: #182238; color: #c9d4e6; border: 1px solid #26334f; border-radius: 7px; padding: 5px 8px; font: inherit; font-size: 12.5px; cursor: pointer; white-space: nowrap; }
+  #bar button:hover { border-color: #f5b942; color: #fff; }
+  #bar button.on { background: #f5b942; border-color: #f5b942; color: #181200; font-weight: 700; }
+  #bar .sep { width: 1px; align-self: stretch; background: #26334f; flex: none; }
+  #game { position: fixed; left: 0; right: 0; top: 52px; bottom: 0; width: 100%; height: calc(100% - 52px); display: block; touch-action: none; }
+  /* Read aloud, never shown: the status line screen readers announce. */
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<header id="bar">
+  <div class="brand">CRASHLAB</div>
+  <div class="group" id="tools"></div>
+  <div class="sep"></div>
+  <div class="group" id="scenes"></div>
+  <div class="sep"></div>
+  <div class="group">
+    <button id="act-pause" type="button">Pause</button>
+    <button id="act-gravity" type="button">Flip gravity</button>
+    <button id="act-clear" type="button">Clear parts</button>
+  </div>
+</header>
+<canvas id="game" aria-label="CrashLab physics sandbox: pick a tool, drop crates, planks, balls and wheels, join them with springs, and wreck the scenes"></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>
