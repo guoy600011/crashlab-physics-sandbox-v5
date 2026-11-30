@@ -1,13 +1,18 @@
-// CrashLab's hand-in (Node 22, standard library only): the game is this directory's
-// game/ folder — a physics sandbox with its own rigid-body engine (game/src/world.js:
-// boxes, balls, springs, explosions), a build toolbar and four one-click scenes
-// (wrecking tower, bridge run, domino run, pyramid & rain) — plain static files a
-// desktop browser loads offline, no library and no network request. The program
-// copies game/ and screenshots/ from beside this file to /output and writes
-// /output/dossier.json, the summary the judge reads, with the vendored make.fun
-// library. The four screenshots are the game's own scenes played forward by its
-// physics: the wrecking ball mid-collapse, the car entering the sagging bridge, a plank
-// being placed, and the dominoes falling.
+// CrashLab — physics sandbox: my own rigid-body engine (boxes and circles,
+// distance springs, driven wheels, radial explosions) behind five
+// build-it-and-break-it scenes — a wrecking-ball tower, a self-driving
+// bridge car, a domino run, a pyramid under a plank of resting balls, and
+// an empty yard with a full parts toolbar.
+//
+// A working best-game-01 entry (Node 22, standard library only): the game is this directory's
+// game/ folder, plain static files a desktop browser loads offline (game/index.html and its ES
+// modules, no library and no network request), and the program hands it in. It copies game/ and
+// screenshots/ from beside this file to /output and writes /output/dossier.json, the summary the
+// judge reads, with the vendored make.fun library. A starting point, not a winner: Block Dodger, a
+// plain 2D canvas game where a paddle dodges falling blocks and catches coins, with a title screen,
+// score, lives and levels, game over and restart, flat colours and no sound. Build your own game
+// (any genre, any library you vendor under game/, or none), put your 3 or 4 PNG or JPEG screenshots
+// in screenshots/ (the first by name is the cover) and run it.
 //
 // Serve it locally with `node serve.ts`, then open http://localhost:8080.
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
@@ -44,16 +49,25 @@ try {
     join(out, 'dossier.json'),
     buildDossier(out, caps),
   );
-  // CrashLab's own receipt: what was handed in, counted from the output itself.
-  const gameFiles = readdirSync(join(out, 'game'), { recursive: true }).length;
-  const shotFiles = readdirSync(join(out, 'screenshots')).length;
-  process.stdout.write(`crashlab: handed in ${gameFiles} game files and ${shotFiles} screenshots\n`);
 } catch (err) {
   if (!(err instanceof DossierError)) throw err;
   // buildDossier stops at its first refusal; print every one, each path with the cap it is over, and exit 1. The
   // grader keeps a run's output from you, so a local run (above) is where you read this before you submit.
   console.error(refusalReport(out, 'game', caps, err));
   process.exitCode = 1;
+}
+
+// CrashLab's receipt: what was actually handed in, counted from the output.
+if (process.exitCode !== 1) {
+  const countFiles = (dir: string): number =>
+    readdirSync(dir, { withFileTypes: true }).reduce(
+      (n, e) => n + (e.isDirectory() ? countFiles(join(dir, e.name)) : 1),
+      0,
+    );
+  const gameFiles = countFiles(join(out, 'game'));
+  const shotFiles = readdirSync(join(out, 'screenshots'), { withFileTypes: true })
+    .filter((e) => e.isFile() && !e.name.startsWith('.')).length;
+  console.log(`crashlab: handed in ${gameFiles} game files and ${shotFiles} screenshots`);
 }
 
 // ---- dossier refusals: this block is the same in every make.fun game and app kit's main.ts ----
